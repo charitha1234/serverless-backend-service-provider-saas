@@ -1,0 +1,103 @@
+namespace aws
+
+const API: str = "127.0.0.1:9001"
+const NEXT: str = "/2018-06-01/runtime/invocation/next"
+
+/// Repeats the event, or fails when the event is `bad`.
+layer EchoOrFail: Handler {
+    fn handle(inv: Invocation) -> Vec<u8> fails { HandlerError } {
+        if inv.event == std.bytes.of_str("bad") { fail HandlerError { reason: "BadEvent", message: "Not understood" } }
+        inv.event.clone()
+    }
+}
+
+fn event(body: str, deadline_ms: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    headers.set("lambda-runtime-aws-request-id", "r1") ?? ()
+    headers.set("lambda-runtime-invocation-id", "a1") ?? ()
+    headers.set("lambda-runtime-deadline-ms", deadline_ms) ?? ()
+    http.StubRoute.ok(.Get, .Exact { path: NEXT }, 200, move headers, std.bytes.of_str(body))
+}
+
+fn lambda(move next: http.StubRoute, response_status: u16) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_route(move next)
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/2018-06-01/runtime/invocation/r1/response" }, response_status, ""))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/2018-06-01/runtime/invocation/r1/error" }, 202, ""))
+}
+
+fn body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "",
+        .Json { data } | .Text { data } => data.clone(),
+        .Empty => "",
+    }
+}
+
+/// Handles one event and returns what was sent back to Lambda.
+fn answers(move config: http.ClientStubConfig) -> Vec<http.ClientRequest> needs { std.tasks.Tasks } fails { RuntimeError } {
+    provide { std.sys.Clock.Test, EchoOrFail, http.Client.Stub(move config) } {
+        serve_one(API)?
+        let sent = http.ClientStubCtrl.requests()
+        [req.clone() for req in sent if !req.url.ends_with(NEXT)]
+    }
+}
+
+fn stop_reason(move config: http.ClientStubConfig) -> Option<RuntimeError> needs { std.tasks.Tasks } {
+    match try answers(move config) { .Ok(_) => .None, .Err(err) => .Some(err) }
+}
+
+test "an event is answered with the handler's result" {
+    provide { std.tasks.PoolTasks } {
+        let sent = answers(lambda(event("hello", "9000"), 202))?
+        assert sent.len() == 1
+        assert sent[0].url == "http://$API/2018-06-01/runtime/invocation/r1/response"
+        assert sent[0].headers.get("Lambda-Runtime-Invocation-Id") == .Some("a1")
+        assert body_text(sent[0]) == "hello"
+    }
+}
+
+test "a failing handler is reported and the loop can continue" {
+    provide { std.tasks.PoolTasks } {
+        let sent = answers(lambda(event("bad", "9000"), 202))?
+        assert sent.len() == 1
+        assert sent[0].url.ends_with("/r1/error")
+        assert sent[0].headers.get("Lambda-Runtime-Function-Error-Type") == .Some("Function.BadEvent")
+        assert body_text(sent[0]) == r#"{"errorMessage":"Not understood","errorType":"Function.BadEvent","stackTrace":[]}"#
+    }
+}
+
+test "an event past its deadline is reported as late" {
+    provide { std.tasks.PoolTasks } {
+        let sent = answers(lambda(event("hello", "0"), 202))?
+        assert sent[0].headers.get("Lambda-Runtime-Function-Error-Type") == .Some("Function.TimedOut")
+    }
+}
+
+test "a response that is too large is reported" {
+    provide { std.tasks.PoolTasks } {
+        let sent = answers(lambda(event("hello", "9000"), 413))?
+        assert sent.len() == 2
+        assert sent[1].headers.get("Lambda-Runtime-Function-Error-Type") == .Some("Function.ResponseTooLarge")
+    }
+}
+
+test "waiting for an event has no time limit" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, EchoOrFail, http.Client.Stub(lambda(event("hello", "9000"), 202)) } {
+        serve_one(API)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].timeout.headers_ms == 0
+        assert sent[0].timeout.total_ms == 0
+    }
+}
+
+test "the process must stop when Lambda refuses or an event is incomplete" {
+    provide { std.tasks.PoolTasks } {
+        let gone = lambda(http.StubRoute.text(.Get, .Exact { path: NEXT }, 500, ""), 202)
+        assert stop_reason(move gone) == .Some(.Refused { step: "next", status: 500 })
+        let refused = lambda(event("hello", "9000"), 400)
+        assert stop_reason(move refused) == .Some(.Refused { step: "response", status: 400 })
+        let incomplete = lambda(http.StubRoute.text(.Get, .Exact { path: NEXT }, 200, "{}"), 202)
+        assert stop_reason(move incomplete) == .Some(.MissingHeader { name: "lambda-runtime-aws-request-id" })
+    }
+}

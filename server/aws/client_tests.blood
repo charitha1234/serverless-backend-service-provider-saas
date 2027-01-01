@@ -1,0 +1,178 @@
+namespace aws
+
+const KEY_ID: str = "AKIAIOSFODNN7EXAMPLE"
+const SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+/// 24 May 2013, the date AWS uses in its published signing examples.
+const EXAMPLE_DATE_S: i64 = 1_369_353_600
+
+fn example_identity() -> Identity {
+    Identity {
+        region_name: "us-east-1",
+        credentials: s3.sigv4.Credentials { access_key_id: KEY_ID, secret_access_key: std.Redacted.new(SECRET.clone()) },
+    }
+}
+
+fn s3_call(move call: Call) -> Call { Call { service: "s3", host: "examplebucket.s3.amazonaws.com", repeatable: true, ..call } }
+
+fn dynamo_call(repeatable: bool) -> Call {
+    Call {
+        service: "dynamodb",
+        host: "dynamodb.us-east-1.amazonaws.com",
+        headers: [("content-type", "application/x-amz-json-1.0"), ("x-amz-target", "DynamoDB_20120810.ListTables")],
+        body: std.bytes.of_str("{}"),
+        repeatable,
+    }
+}
+
+fn answer(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(.Ok { status, body: std.bytes.of_str(body) })
+}
+
+/// Once the client waits before a retry, the service is healthy again.
+layer RecoversOnWait: std.sys.Clock needs { std.sys.Clock, http.ClientStubCtrl } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+    }
+}
+
+/// The signature sent for `call` on AWS's example date.
+fn sent_signature(call: Call) -> str fails { AwsError } {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(answer(200, "")) } {
+        std.sys.Clock.Test.advance(std.time.seconds(EXAMPLE_DATE_S))
+        let _ = send(example_identity(), call)?
+        let auth = http.ClientStubCtrl.requests()[0].headers.get("authorization") ?? ""
+        let at = (auth.find("Signature=") ?? 0) + 10
+        auth[at..auth.len()].clone()
+    }
+}
+
+struct Attempted { outcome: Result<u16, AwsError>, requests: u64 }
+
+fn attempt(call: Call, move replies: http.ClientStubConfig) -> Attempted {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(move replies) } {
+        let outcome: Result<u16, AwsError> = match try send(example_identity(), call) { .Ok(res) => .Ok(res.status), .Err(err) => .Err(err) }
+        Attempted { outcome, requests: http.ClientStubCtrl.request_count() }
+    }
+}
+
+fn attempt_then_recover(call: Call, move replies: http.ClientStubConfig) -> Attempted needs { std.sys.Clock } {
+    provide { crypto.Unaudited, RecoversOnWait, std.sys.Random.Fixed, http.Client.Stub(move replies) } {
+        let outcome: Result<u16, AwsError> = match try send(example_identity(), call) { .Ok(res) => .Ok(res.status), .Err(err) => .Err(err) }
+        Attempted { outcome, requests: http.ClientStubCtrl.request_count() }
+    }
+}
+
+test "signatures match AWS's published S3 examples" {
+    let get = s3_call(Call { service: "", host: "", repeatable: true, method: .Get, path: "/test.txt", headers: [("range", "bytes=0-9")] })
+    assert sent_signature(get)? == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    let put = s3_call(Call {
+        service: "", host: "", repeatable: true, method: .Put, path: "/test$$file.text",
+        headers: [("date", "Fri, 24 May 2013 00:00:00 GMT"), ("x-amz-storage-class", "REDUCED_REDUNDANCY")],
+        body: std.bytes.of_str("Welcome to Amazon S3."),
+    })
+    assert sent_signature(put)? == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+    let lifecycle = s3_call(Call { service: "", host: "", repeatable: true, method: .Get, query: [("lifecycle", "")] })
+    assert sent_signature(lifecycle)? == "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+    let list = s3_call(Call { service: "", host: "", repeatable: true, method: .Get, query: [("max-keys", "2"), ("prefix", "J")] })
+    assert sent_signature(list)? == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+// AWS publishes no example in this form. These come from a separate signer that reproduces the S3 examples.
+test "other services sign the path encoded twice" {
+    assert sent_signature(dynamo_call(true))? == "88635b8f41e18aff1779b65139901884439c171d6bedca73f86010dadfc05bef"
+    let push = Call {
+        service: "execute-api", host: "abc.execute-api.us-east-1.amazonaws.com", repeatable: true,
+        path: "/live/@connections/L0SM9cOFvHcCIhw=", body: std.bytes.of_str("hi"),
+    }
+    assert sent_signature(push)? == "bdf6ada881a5caba8b390583dabbc9c87314b2bcf311b79d200bb8b99fc27db3"
+}
+
+test "the address is sent encoded once, with the session token" {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(answer(200, "")) } {
+        let who = example_identity()
+        who.credentials.session_token = .Some(std.Redacted.new("session"))
+        let call = Call { service: "execute-api", host: "abc.example.com", path: "/live/@connections/a b=", query: [("k", "1&2")], repeatable: true }
+        let _ = send(who, call)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://abc.example.com/live/%40connections/a%20b%3D?k=1%262"
+        assert sent[0].headers.get("x-amz-security-token") == .Some("session")
+    }
+}
+
+test "throttling is retried even when the work is not repeatable" {
+    provide { std.sys.Clock.Test } {
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ThrottlingException","message":"Slow down"}"#
+        let recovered = attempt_then_recover(dynamo_call(false), answer(400, body))
+        assert recovered.outcome == .Ok(200)
+        assert recovered.requests == 2
+
+        let exhausted = attempt(dynamo_call(false), answer(400, body))
+        assert exhausted.requests == MAX_ATTEMPTS
+        let .Err(err) = exhausted.outcome else { std.test.fail_msg("expected an error"); return }
+        assert err.kind == .Throttled
+        assert err.code == "ThrottlingException"
+        assert err.attempts == MAX_ATTEMPTS
+    }
+}
+
+test "an unknown outcome is retried only when repeating is safe" {
+    provide { std.sys.Clock.Test } {
+        assert attempt_then_recover(dynamo_call(true), answer(500, "")).outcome == .Ok(200)
+        let once = attempt(dynamo_call(false), answer(500, ""))
+        assert once.requests == 1
+        let .Err(err) = once.outcome else { std.test.fail_msg("expected an error"); return }
+        assert err.kind == .Unavailable { outcome_known: false }
+    }
+}
+
+test "a connection that was never made is always retried" {
+    provide { std.sys.Clock.Test } {
+        let refused = http.ClientStubConfig.empty().with_default_reply(.Err { kind: .Connect { detail: "refused" } })
+        assert attempt_then_recover(dynamo_call(false), move refused).outcome == .Ok(200)
+        let lost = http.ClientStubConfig.empty().with_default_reply(.Err { kind: .Transport { detail: "reset" } })
+        assert attempt(dynamo_call(false), move lost).requests == 1
+    }
+}
+
+test "refusals are returned at once, with AWS's own code" {
+    let refused = attempt(dynamo_call(true), answer(400, r#"{"__type":"x#ConditionalCheckFailedException","Message":"The condition failed"}"#))
+    assert refused.requests == 1
+    let .Err(err) = refused.outcome else { std.test.fail_msg("expected an error"); return }
+    assert err.kind == .Rejected
+    assert err.code == "ConditionalCheckFailedException"
+    assert err.message == "The condition failed"
+
+    let denied = attempt(dynamo_call(true), answer(403, "<Error><Code>AccessDenied</Code><Message>No</Message></Error>"))
+    assert denied.requests == 1
+    let .Err(why) = denied.outcome else { std.test.fail_msg("expected an error"); return }
+    assert why.kind == .Denied
+    assert why.code == "AccessDenied"
+    assert why.message == "No"
+}
+
+test "retries stop when the time budget is used" {
+    let call = dynamo_call(true)
+    call.budget_ms = 1
+    assert attempt(call, answer(503, "")).requests < MAX_ATTEMPTS
+}
+
+test "the identity comes from the environment and hides its secrets" {
+    let vars = std.sys.EnvMap.from([
+        ("AWS_REGION", "ca-central-1"), ("AWS_ACCESS_KEY_ID", "AKID"), ("AWS_SECRET_ACCESS_KEY", "hush"), ("AWS_SESSION_TOKEN", "token"),
+    ])?
+    provide { std.sys.Env.Fixed(vars) } {
+        let who = Identity.from_env()?
+        assert who.region_name == "ca-central-1"
+        let shown = std.text.show(who)
+        assert !shown.contains("hush")
+        assert !shown.contains("token\"")
+    }
+    provide { std.sys.Env.Empty } {
+        let .Err(missing) = try Identity.from_env() else { std.test.fail_msg("expected an error"); return }
+        assert missing.name == "AWS_REGION"
+    }
+}

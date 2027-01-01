@@ -1,0 +1,10 @@
+/// The server packages. Each folder under `server/` is one package with its own `package.blood`.
+/// `toolchain` pins the compiler: Blood changes its APIs between releases.
+Workspace {
+    members: ["server/*"]
+    toolchain: "0.0.30"
+    grants: [
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

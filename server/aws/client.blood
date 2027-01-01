@@ -1,0 +1,287 @@
+/// The signed client used for every AWS service: it signs, sends, retries and explains failures.
+namespace aws
+
+/// Attempts for one call, including the first.
+pub const MAX_ATTEMPTS: u64 = 4
+const BACKOFF_BASE_NS: u64 = 50_000_000
+const BACKOFF_MAX_NS: u64 = 2_000_000_000
+
+/// Who is calling, and from which region. On Lambda this comes from the function's role.
+@derive(Show)
+pub struct Identity {
+    pub region_name: str
+    pub credentials: s3.sigv4.Credentials
+}
+
+/// A required environment variable is missing or empty.
+@derive(Eq, Show)
+pub struct MissingVariable { pub name: str }
+
+/// One request to an AWS service.
+pub struct Call {
+    /// The name used for signing, such as `dynamodb`, `rds-data` or `execute-api`.
+    pub service: str
+    pub host: str
+    pub method: http.Method = .Post
+    /// Not encoded. `send` encodes it.
+    pub path: str = "/"
+    pub query: Vec<(str, str)> = []
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    /// Whether doing it twice has the same result as doing it once. When false, a failure that
+    /// leaves the outcome unknown is returned instead of retried.
+    pub repeatable: bool
+    /// Time for all attempts together.
+    pub budget_ms: u64 = 10_000
+    /// Only for local stand-ins such as DynamoDB Local. The HTTP layer must allow it too.
+    pub plain_http: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// AWS asked us to slow down, and kept asking.
+    Throttled
+    /// The service failed or did not answer. `outcome_known` is false when it may have done the work.
+    Unavailable { outcome_known: bool }
+    /// The caller's role lacks a permission, or the credentials are not accepted.
+    Denied
+    /// The service understood the request and refused it. `code` says why.
+    Rejected
+    /// The request could not be built or signed.
+    Invalid
+}
+
+/// A failed call. It never contains credentials or the request body.
+@derive(Eq, Show)
+pub struct AwsError {
+    pub service: str
+    pub kind: ErrorKind
+    /// AWS's own error name, such as `ConditionalCheckFailedException`. Empty when there was no answer.
+    pub code: str = ""
+    pub message: str
+    pub status: u16 = 0
+    pub request_id: str = ""
+    pub attempts: u64 = 1
+}
+
+/// Reads the identity that Lambda puts in the environment.
+pub fn Identity.from_env() -> Identity needs { std.sys.Env } fails { MissingVariable } {
+    let token = std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+    Identity {
+        region_name: required_var("AWS_REGION")?,
+        credentials: s3.sigv4.Credentials {
+            access_key_id: required_var("AWS_ACCESS_KEY_ID")?,
+            secret_access_key: std.Redacted.new(required_var("AWS_SECRET_ACCESS_KEY")?),
+            session_token: if token == "" { .None } else { .Some(std.Redacted.new(token)) },
+        },
+    }
+}
+
+/// Sends `call`, and returns the response when AWS accepted it (status 200 to 299).
+pub fn send(
+    identity: Identity,
+    call: Call,
+) -> http.ClientResponse needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { AwsError } {
+    let started = std.sys.Clock.now()
+    let budget_ns = call.budget_ms * 1_000_000
+    let driver = backoff(call)?.start_at(started)
+    let rng = std.rand.seeded(random_seed())
+    loop (attempt: u64 = 1) {
+        let left_ns = std.u64.saturating_sub(started + budget_ns, std.sys.Clock.now())
+        let req = signed_request(identity, call, left_ns / 1_000_000 + 1)?
+        let failure = match try http.Client.execute(req) {
+            .Ok(res) => if res.is_ok() { return res } else { response_failure(call, res, attempt) },
+            .Err(err) => transport_failure(call, err, attempt),
+        }
+        if !may_retry(failure.kind, call.repeatable) { fail failure }
+        let word = rng.next()
+        let .Continue { delay_ns, .. } = driver.step(std.sys.Clock.now(), word, .None) else { fail failure }
+        let spent = std.u64.saturating_sub(std.sys.Clock.now(), started)
+        if spent + delay_ns >= budget_ns { fail failure }
+        std.sys.Clock.sleep(std.time.nanos(delay_ns))
+        // The event's deadline passed during the wait, so nobody is left to use the answer.
+        if std.tasks.scope_cancelled() { fail failure }
+        continue(attempt + 1)
+    }
+}
+
+priv fn may_retry(kind: ErrorKind, repeatable: bool) -> bool {
+    match kind {
+        .Throttled => true,
+        .Unavailable { outcome_known } => outcome_known || repeatable,
+        .Denied | .Rejected | .Invalid => false,
+    }
+}
+
+priv fn backoff(call: Call) -> schedule.Schedule fails { AwsError } {
+    try {
+        schedule.exponential(BACKOFF_BASE_NS).capped(BACKOFF_MAX_NS)?.jittered(.Full)?.with_recurs(MAX_ATTEMPTS - 1)?
+    } catch { err => fail invalid(call, "retry schedule: $err") }
+}
+
+/// Different in every process, so that functions that fail together do not retry together.
+priv fn random_seed() -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) ?? []
+    if bytes.len() < 8 { return std.sys.Clock.now() }
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == 8 { break acc }
+        continue(i + 1, (acc << 8) | bytes[i].to_u64())
+    }
+}
+
+priv fn signed_request(
+    identity: Identity,
+    call: Call,
+    left_ms: u64,
+) -> http.ClientRequest needs { crypto.Crypto, std.sys.Clock } fails { AwsError } {
+    // S3 signs the path as it is sent. Every other service signs the encoded path encoded once more.
+    let encoding: s3.sigv4.PathEncoding = if call.service == "s3" { .Single } else { .Double }
+    let headers = call.headers.clone()
+    headers.push(("host", call.host.clone()))
+    let scope = s3.sigv4.Scope { region_name: identity.region_name.clone(), service_name: call.service.clone() }
+    let input = s3.sigv4.SignInput {
+        method: call.method.name(),
+        path: call.path.clone(),
+        query: call.query.clone(),
+        headers,
+        payload: s3.sigv4.hash_payload(call.body.view_of()),
+        timestamp: std.sys.Clock.wall(),
+    }
+    let signed = try { s3.sigv4.sign(identity.credentials, scope, input, encoding)? } catch {
+        err => fail invalid(call, "signing: ${err.message}"),
+    }
+    let scheme = if call.plain_http { "http" } else { "https" }
+    let url = "$scheme://${call.host}${encode_path(call.path)}${encode_query(call.query)}"
+    let defaults = http.ClientTimeout.default()
+    let timeout = http.ClientTimeout {
+        connect_ms: std.num.min<u64>(defaults.connect_ms, left_ms),
+        headers_ms: std.num.min<u64>(defaults.headers_ms, left_ms),
+        total_ms: left_ms,
+        idle_ms: std.num.min<u64>(defaults.idle_ms, left_ms),
+    }
+    try {
+        let req = http.ClientRequest.new(call.method, url).with_timeout(timeout)
+        for (name, value) in call.headers { req = req.with_header(name, value)? }
+        req = req.with_header("x-amz-date", signed.amz_date)?
+        req = req.with_header("x-amz-content-sha256", signed.content_sha256)?
+        req = req.with_header("authorization", signed.authorization)?
+        if signed.security_token is .Some(token) { req = req.with_header("x-amz-security-token", token.expose())? }
+        if call.body.is_empty() { req } else { req.with_bytes_body(call.body.clone()) }
+    } catch { _ => fail invalid(call, "a header name or value is not allowed") }
+}
+
+priv fn encode_path(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.enc.push_percent(mut out, part, .Component)
+    }
+    out
+}
+
+priv fn encode_query(query: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in query {
+        out.push(if out == "" { "?" } else { "&" })
+        std.enc.push_percent(mut out, name, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+priv fn invalid(call: Call, message: str) -> AwsError {
+    AwsError { service: call.service.clone(), kind: .Invalid, message: message.clone() }
+}
+
+priv fn transport_failure(call: Call, err: http.ClientError, attempts: u64) -> AwsError {
+    // Without a connection nothing was sent, so the work was certainly not done.
+    let outcome_known = match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } => true,
+            .Timeout { phase } => phase is .Connect,
+            _ => false,
+        },
+        .Response { .. } => false,
+    }
+    AwsError { service: call.service.clone(), kind: .Unavailable { outcome_known }, message: err.describe(), attempts }
+}
+
+const THROTTLE_CODES: [str; 12] = [
+    "BandwidthLimitExceeded",
+    "PriorRequestNotComplete",
+    "ProvisionedThroughputExceededException",
+    "RequestLimitExceeded",
+    "RequestThrottled",
+    "RequestThrottledException",
+    "SlowDown",
+    "ThrottledException",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "TransactionInProgressException",
+]
+
+priv fn is_throttle(code: str) -> bool {
+    for known in THROTTLE_CODES { if known == code { return true } }
+    false
+}
+
+priv fn response_failure(call: Call, res: http.ClientResponse, attempts: u64) -> AwsError {
+    let text = res.text() ?? ""
+    let code = error_code(res, text)
+    let kind: ErrorKind = if res.status == 429 || is_throttle(code) {
+        .Throttled
+    } else if res.status >= 500 || res.status == 408 {
+        .Unavailable { outcome_known: false }
+    } else if res.status == 401 || res.status == 403 || code == "AccessDeniedException" {
+        .Denied
+    } else {
+        .Rejected
+    }
+    let request_id = res.header("x-amzn-requestid") ?? res.header("x-amz-request-id") ?? ""
+    AwsError {
+        service: call.service.clone(),
+        kind,
+        code,
+        message: error_message(text),
+        status: res.status,
+        request_id,
+        attempts,
+    }
+}
+
+/// AWS names errors in a header, in JSON as `__type` or `code`, or in XML as `<Code>`.
+priv fn error_code(res: http.ClientResponse, text: str) -> str {
+    let raw = res.header("x-amzn-errortype") ?? json_text(text, "__type") ?? json_text(text, "code") ?? between(text, "<Code>", "</Code>") ?? ""
+    // `com.amazonaws.dynamodb.v20120810#Name` and `Name:http://...` both mean `Name`.
+    let start = match try raw.rfind("#") { .Ok(at) => at + 1, .Err(_) => 0 }
+    let name = raw[start..raw.len()]
+    let end = name.find(":") ?? name.len()
+    name[0..end].clone()
+}
+
+priv fn error_message(text: str) -> str {
+    json_text(text, "message") ?? json_text(text, "Message") ?? between(text, "<Message>", "</Message>") ?? ""
+}
+
+priv fn json_text(text: str, key: str) -> Option<str> {
+    let doc = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    try { doc.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn between(text: str, open: str, close: str) -> Option<str> {
+    try {
+        let start = text.find(open)? + open.len()
+        let rest = text[start..text.len()]
+        .Some(rest[0..rest.find(close)?].clone())
+    } catch { std.NotFound => .None }
+}
+
+priv fn required_var(name: str) -> str needs { std.sys.Env } fails { MissingVariable } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value == "" { fail MissingVariable { name: name.clone() } }
+    value
+}

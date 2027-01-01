@@ -1,0 +1,12 @@
+/// Everything that is specific to AWS: the Lambda runtime loop and the signed AWS client.
+Package {
+    name: "aws"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "s3.sigv4", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,50 @@
+/// The program that runs on Lambda.
+namespace serverless_backend_service_provider_saas
+
+/// Keep equal to `version` in `package.blood`.
+pub const VERSION: str = "0.1.0"
+
+/// Lambda's local address is plain HTTP on this machine. Everything else uses HTTPS.
+pub fn lambda_http() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 4 }
+}
+
+/// Answers every request with the version, until there are features to call.
+pub layer Health: aws.Handler {
+    fn handle(_inv: aws.Invocation) -> Vec<u8> fails { aws.HandlerError } { std.bytes.of_str(health_response()) }
+}
+
+@derive(std.Json)
+struct HttpResponse { statusCode: u16, headers: Map<str, str>, body: str }
+
+@derive(std.Json)
+struct HealthBody { status: str, version: str }
+
+pub fn health_response() -> str {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    let body = std.json.encode(HealthBody { status: "ok", version: VERSION })
+    std.json.encode(HttpResponse { statusCode: 200, headers, body })
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, aws.InterruptibleClock, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup,
+        http.Client.Reactor(lambda_http()), Health,
+    } {
+        if std.sys.Env.arg(0) == .Some("--version") {
+            return match try std.sys.Stdio.write_out("$VERSION\n") { .Ok(_) => 0, .Err(_) => 1 }
+        }
+        let .Some(api) = std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") else {
+            std.sys.Stdio.eprintln("This program runs on AWS Lambda. Use --version to see its version.")
+            return 2
+        }
+        let .Err(err) = try aws.serve(api) else { return 0 }
+        std.sys.Stdio.eprintln("stopped: $err")
+        1
+    }
+}
+
+test "the health response is what API Gateway expects" {
+    assert health_response() == r#"{"statusCode":200,"headers":{"content-type":"application/json"},"body":"{\"status\":\"ok\",\"version\":\"0.1.0\"}"}"#
+}

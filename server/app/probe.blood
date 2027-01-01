@@ -1,0 +1,63 @@
+/// A test program for `tools/runtime-check.mjs`. It uses the production runtime loop, client,
+/// TLS and cryptography, with a handler that fails, waits or calls a service on request.
+namespace serverless_backend_service_provider_saas.probe
+
+@derive(std.Json)
+struct Order { action: str, ms: u64 = 0, host: str = "", repeatable: bool = true }
+
+layer Obey(move who: aws.Identity): aws.Handler needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Random } {
+    fn handle(inv: aws.Invocation) -> Vec<u8> fails { aws.HandlerError } {
+        let order = try { std.json.decode_bytes<Order>(inv.event.view_of())? } catch {
+            _ => fail aws.HandlerError { reason: "BadEvent", message: "The event is not an order." },
+        }
+        match order.action {
+            "fail" => fail aws.HandlerError { reason: "Requested", message: "Failed on request." },
+            "wait" => std.sys.Clock.sleep(std.time.millis(order.ms.to_i64())),
+            "call" => return call_service(who, order)?,
+            _ => (),
+        }
+        inv.event.clone()
+    }
+}
+
+fn call_service(
+    who: aws.Identity,
+    order: Order,
+) -> Vec<u8> needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Random } fails { aws.HandlerError } {
+    try {
+        let res = aws.send(who, aws.Call {
+            service: "execute-api",
+            host: order.host.clone(),
+            path: "/live/@connections/L0SM9cOFvHcCIhw=",
+            query: [("note", "a b&c")],
+            body: std.bytes.of_str("hello"),
+            repeatable: order.repeatable,
+            plain_http: true,
+        })?
+        res.body
+    } catch {
+        aws.AwsError { kind, code, attempts, .. } => fail aws.HandlerError { reason: "AwsError", message: "$kind $code after $attempts" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, aws.InterruptibleClock, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Live, http.DnsLookup,
+        http.Client.Reactor(serverless_backend_service_provider_saas.lambda_http()),
+    } {
+        let api = std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") ?? ""
+        let who = try { aws.Identity.from_env()? } catch {
+            aws.MissingVariable { name } => {
+                let why = aws.HandlerError { reason: "ConfigInvalid", message: "$name is not set." }
+                aws.report_start_failure(api, why) ?? ()
+                std.sys.Stdio.eprintln("not started: $name is not set")
+                return 1
+            },
+        }
+        provide { Obey(move who) } {
+            let .Err(err) = try aws.serve(api) else { return 0 }
+            std.sys.Stdio.eprintln("stopped: $err")
+            1
+        }
+    }
+}

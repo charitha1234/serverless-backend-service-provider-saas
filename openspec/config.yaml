@@ -1,0 +1,14 @@
+schema: spec-driven
+
+context: |
+  Backend code is Blood, pinned to one toolchain version. Blood is pre-alpha and breaks APIs between releases.
+  The MVP targets AWS only (Lambda + API Gateway), but provider code stays behind provider-neutral services.
+  The dashboard and infrastructure code are TypeScript (React, AWS CDK).
+  PostgreSQL and DynamoDB must behave identically through the data API. A feature that only one can honour is out.
+  Production code uses crypto.awslc and tls.awslc, never the *.Unaudited backends.
+
+rules:
+  specs:
+    - Describe behaviour a user or client can observe; keep AWS service names out unless the user sees them.
+  tasks:
+    - Every task that touches data access must run the shared engine conformance suite.

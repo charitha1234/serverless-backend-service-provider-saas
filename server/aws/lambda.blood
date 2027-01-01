@@ -1,0 +1,153 @@
+/// The Lambda runtime loop: ask Lambda for an event, handle it, send the answer, repeat.
+namespace aws
+
+/// Time kept back before Lambda's own deadline, so a late event gets a clear error
+/// instead of Lambda stopping the process.
+pub const DEADLINE_MARGIN_MS: u64 = 500
+
+const API_VERSION: str = "2018-06-01"
+
+/// One event, as Lambda delivered it.
+@derive(Eq)
+pub struct Invocation {
+    pub id: str
+    /// Identifies this attempt. Lambda checks it when it is sent back with the answer.
+    pub attempt: Option<str>
+    /// When Lambda stops the process, in Unix milliseconds.
+    pub deadline_ms: u64
+    pub trace: Option<str>
+    pub event: Vec<u8>
+}
+
+/// Why an event could not be handled. Lambda logs both fields, so neither may hold a secret.
+@derive(Eq, Show)
+pub struct HandlerError {
+    /// Starts with a capital letter, such as `BadEvent`. Reported as `Function.BadEvent`.
+    pub reason: str
+    pub message: str
+}
+
+/// The runtime cannot continue. The process must exit, and Lambda starts a new one.
+@derive(Eq, Show)
+pub enum RuntimeError {
+    /// Lambda's local address did not answer.
+    Unreachable { step: str, detail: str }
+    /// Lambda answered with a status that leaves nothing to retry.
+    Refused { step: str, status: u16 }
+    /// An event arrived without a header that Lambda always sends.
+    MissingHeader { name: str }
+}
+
+/// What a Lambda function does with an event. Each role of the program is one layer.
+/// It runs on a worker thread, so that it can be stopped at the deadline.
+pub shareable service Handler {
+    fn handle(inv: Invocation) -> Vec<u8> fails { HandlerError };
+}
+
+/// The machine's clock, with waits that end when the deadline passes. The standard clock's `sleep`
+/// cannot be interrupted, so one long wait would hide a late event until Lambda stops the process.
+/// Every program that calls [[serve]] provides this.
+pub layer InterruptibleClock: std.sys.Clock needs { std.sys.Clock, std.tasks.Tasks } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.tasks.sleep(d) ?? () }
+}
+
+/// Handles events until Lambda stops the process. `api` is `AWS_LAMBDA_RUNTIME_API`.
+pub fn serve(api: str) needs { Handler, http.Client, std.sys.Clock, std.tasks.Tasks } fails { RuntimeError } {
+    loop { serve_one(api)? }
+}
+
+/// Handles one event. A failing or late handler is reported to Lambda and is not a `RuntimeError`.
+pub fn serve_one(api: str) needs { Handler, http.Client, std.sys.Clock, std.tasks.Tasks } fails { RuntimeError } {
+    let inv = next_invocation(api)?
+    let outcome = handle_before_deadline(inv)
+    match move outcome {
+        .Ok(body) => send_response(api, inv, move body)?,
+        .Err(err) => send_error(api, inv, err)?,
+    }
+}
+
+/// Milliseconds left for the handler. Zero when the deadline has passed.
+pub fn Invocation.remaining_ms(inv: Invocation) -> u64 needs { std.sys.Clock } {
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    std.u64.saturating_sub(inv.deadline_ms, now_ms + DEADLINE_MARGIN_MS)
+}
+
+priv fn handle_before_deadline(inv: Invocation) -> Result<Vec<u8>, HandlerError> needs { Handler, std.sys.Clock, std.tasks.Tasks } {
+    let left = std.time.millis(inv.remaining_ms().to_i64())
+    try { .Ok(with_timeout(left) { Handler.handle(inv)? }) } catch {
+        std.tasks.Timeout => .Err(HandlerError { reason: "TimedOut", message: "The event was not handled before the deadline." }),
+        HandlerError { reason, message } => .Err(HandlerError { reason, message }),
+    }
+}
+
+priv fn next_invocation(api: str) -> Invocation needs { http.Client } fails { RuntimeError } {
+    // No time limit: Lambda may freeze the process for hours between two events.
+    let wait = http.ClientTimeout { headers_ms: 0, total_ms: 0, idle_ms: 0 }
+    let req = http.ClientRequest.get("http://$api/$API_VERSION/runtime/invocation/next").with_timeout(wait)
+    let res = call_runtime("next", req)?
+    if res.status != 200 { fail .Refused { step: "next", status: res.status } }
+    let id = required_header(res, "lambda-runtime-aws-request-id")?
+    let deadline = required_header(res, "lambda-runtime-deadline-ms")?
+    let deadline_ms = try { std.text.parse_u64(deadline)? } catch {
+        _ => fail .MissingHeader { name: "lambda-runtime-deadline-ms" },
+    }
+    let attempt = res.header("lambda-runtime-invocation-id")
+    let trace = res.header("lambda-runtime-trace-id")
+    Invocation { id, attempt, deadline_ms, trace, event: res.body }
+}
+
+priv fn send_response(api: str, inv: Invocation, move body: Vec<u8>) needs { http.Client } fails { RuntimeError } {
+    let req = http.ClientRequest.post("http://$api/$API_VERSION/runtime/invocation/${inv.id}/response").with_bytes_body(move body)
+    let status = post(inv, "response", move req)?
+    if status == 413 {
+        let too_large = HandlerError { reason: "ResponseTooLarge", message: "The response is larger than Lambda allows." }
+        return send_error(api, inv, too_large)?
+    }
+    if status != 202 { fail .Refused { step: "response", status } }
+}
+
+@derive(std.Json)
+priv struct ErrorReport { errorMessage: str, errorType: str, stackTrace: Vec<str> }
+
+priv fn send_error(api: str, inv: Invocation, err: HandlerError) needs { http.Client } fails { RuntimeError } {
+    let kind = "Function.${err.reason}"
+    let report = ErrorReport { errorMessage: err.message.clone(), errorType: kind.clone(), stackTrace: [] }
+    let req = http.ClientRequest.post("http://$api/$API_VERSION/runtime/invocation/${inv.id}/error").with_json(report)
+    let status = post(inv, "error", with_runtime_header(move req, "Lambda-Runtime-Function-Error-Type", kind)?)?
+    if status != 202 { fail .Refused { step: "error", status } }
+}
+
+/// Reports that the process could not start. Call it before exiting.
+pub fn report_start_failure(api: str, err: HandlerError) needs { http.Client } fails { RuntimeError } {
+    let kind = "Runtime.${err.reason}"
+    let report = ErrorReport { errorMessage: err.message.clone(), errorType: kind.clone(), stackTrace: [] }
+    let req = http.ClientRequest.post("http://$api/$API_VERSION/runtime/init/error").with_json(report)
+    let res = call_runtime("init", with_runtime_header(move req, "Lambda-Runtime-Function-Error-Type", kind)?)?
+    if res.status != 202 { fail .Refused { step: "init", status: res.status } }
+}
+
+priv fn post(inv: Invocation, step: str, move req: http.ClientRequest) -> u16 needs { http.Client } fails { RuntimeError } {
+    let ready = match inv.attempt {
+        .Some(attempt) => with_runtime_header(move req, "Lambda-Runtime-Invocation-Id", attempt)?,
+        .None => req,
+    }
+    call_runtime(step, ready)?.status
+}
+
+priv fn with_runtime_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { RuntimeError } {
+    try { req.with_header(name, value)? } catch { _ => fail .MissingHeader { name: name.clone() } }
+}
+
+priv fn call_runtime(step: str, req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { RuntimeError } {
+    try { http.Client.execute(req)? } catch {
+        err => fail .Unreachable { step: step.clone(), detail: err.describe() },
+    }
+}
+
+priv fn required_header(res: http.ClientResponse, name: str) -> str fails { RuntimeError } {
+    let .Some(value) = res.header(name) else { fail .MissingHeader { name: name.clone() } }
+    value
+}
